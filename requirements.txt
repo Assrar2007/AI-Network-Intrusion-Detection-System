@@ -1,6 +1,11 @@
-streamlit
-pandas
-numpy
-scikit-learn
-matplotlib
-seaborn
+# Runtime dependencies. Lower bounds are the versions the app was developed
+# and tested against (Python 3.11+); Altair and pyarrow arrive with Streamlit
+# and are not pinned separately.
+streamlit>=1.40
+pandas>=2.2
+numpy>=1.26
+scikit-learn>=1.5
+tabulate>=0.9          # pandas .to_markdown(), used by the Markdown export
+
+# Development / test only:
+#   pip install pytest
