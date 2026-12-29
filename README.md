@@ -41,7 +41,17 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The app opens at <http://localhost:8501>. To run the tests:
+The app opens at <http://localhost:8501>.
+
+> **If `streamlit` is not found**, pip installed its launcher somewhere that
+> is not on your `PATH`. Invoke it through the interpreter instead, which
+> always works:
+>
+> ```bash
+> python -m streamlit run app.py
+> ```
+
+To run the tests:
 
 ```bash
 pip install pytest
@@ -52,18 +62,73 @@ python -m pytest tests -q
 
 `streamlit`, `pandas`, `numpy`, `scikit-learn`, `tabulate`. Charts use Altair,
 which ships with Streamlit. `matplotlib` and `seaborn` were dropped in this
-version. Developed and verified against Streamlit 1.69, pandas 3.0,
-NumPy 2.5, scikit-learn 1.9, Altair 6.4; `requirements.txt` sets lower bounds
-rather than exact pins.
+version.
 
-### Deployment
+`requirements.txt` pins exact versions — Streamlit 1.69.0, pandas 3.0.5,
+NumPy 2.5.2, scikit-learn 1.9.0, tabulate 0.10.0 — rather than lower bounds,
+so a deployment cannot drift onto an untested release. Those are the versions
+the test suite runs against, and a test fails if the pins stop matching what
+is installed.
 
-Any host that runs a Streamlit process works (Streamlit Community Cloud,
-a container, a VM). The app is stateless between sessions: it writes no files,
-keeps no database and makes no outbound requests with your data. If you deploy
-it where others can reach it, remember that anyone who can open the page can
-upload a file and consume the machine's CPU and memory — put it behind
-authentication, and do not place real capture data on a shared host.
+## Deployment
+
+The app is stateless between sessions: it writes no files, keeps no database
+and makes no outbound requests with your data. Any host that runs a Streamlit
+process works — Community Cloud, a container, a VM.
+
+### Streamlit Community Cloud
+
+1. Push the branch you want to deploy to GitHub.
+2. At <https://share.streamlit.io>, choose **Create app** → deploy from a
+   repository, and set:
+   - **Repository:** `Assrar2007/AI-Network-Intrusion-Detection-System`
+   - **Branch:** `main`
+   - **Main file path:** `app.py`
+3. Open **Advanced settings** and set the **Python version**. Community Cloud
+   defaults to **3.12**, which is what the pins in `requirements.txt` were
+   verified against. Leave it at 3.12 unless you have a reason not to.
+4. Deploy. Later pushes to the selected branch redeploy automatically.
+
+There is **no `runtime.txt`** in this repository, and adding one would not
+help: Community Cloud selects the interpreter from that dropdown, not from a
+file. The Streamlit docs also advise developing on the same Python version you
+deploy on — worth knowing if you work locally on a newer interpreter than the
+one the app runs on.
+
+`requirements.txt` is the **only** dependency file here on purpose. Community
+Cloud looks for `uv.lock`, `Pipfile`, `environment.yml`, `requirements.txt`
+and `pyproject.toml` in that order, and more than one makes the resolved
+environment ambiguous. Every version in it is pinned exactly and was checked
+to install from binary wheels on CPython 3.12.
+
+### `.streamlit/config.toml`
+
+Applies both locally and when hosted:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| `server.headless` | `true` | Required for a hosted process; stops it trying to open a browser. |
+| `server.maxUploadSize` | `200` | Kept in step with `MAX_FILE_BYTES`, so the uploader and the validator quote the same limit. |
+| `server.enableXsrfProtection`, `server.enableCORS` | `true` | Defaults, set explicitly so a future default change cannot quietly loosen them. |
+| `browser.gatherUsageStats` | `false` | No usage statistics from the deployed app. |
+| `client.showErrorDetails` | `"none"` | Viewers of a public app should not see tracebacks; they leak paths and versions. Handled errors still show their own message. |
+| `theme.base`, `theme.primaryColor` | light, `#2c7fb8` | Matches the chart palette. |
+
+While developing you usually want tracebacks back. Override without editing
+the file:
+
+```powershell
+$env:STREAMLIT_CLIENT_SHOW_ERROR_DETAILS = "full"
+```
+
+### Before you make a deployment public
+
+- Anyone who can open the page can upload a file and consume the host's CPU
+  and memory. There is no authentication, no rate limiting and no quota.
+- Put it behind access control if that matters, and **do not** put real
+  capture data on a shared host.
+- Hosting changes nothing about what the app stores: uploads stay in memory
+  for the session and are never written to disk or persisted between runs.
 
 ## Workflow
 
@@ -208,6 +273,7 @@ nids/training.py        Model registry, reproducible config, fitted model
 nids/evaluation.py      Metrics, curves, baselines, threshold sweep
 nids/export.py          In-memory export payloads
 nids/charts.py          Altair chart builders
+.streamlit/config.toml  Streamlit settings, local and hosted
 tests/                  pytest suite
 ```
 
@@ -218,7 +284,9 @@ cleaning (missing columns, bad labels, duplicates, `Infinity`, imbalance,
 limits), leakage-safe splitting (disjoint parts, reproducibility,
 stratification, fallback), preprocessing fitted on training data only, feature
 order preservation at inference, metric correctness against hand-computed
-cases, export provenance and caveats, and chart rendering.
+cases, export provenance and caveats, chart rendering, and the deployment config
+(that `maxUploadSize` matches the app's own limit, that pins match what is
+installed, and that only one dependency file is present).
 
 ```bash
 python -m pytest tests -q

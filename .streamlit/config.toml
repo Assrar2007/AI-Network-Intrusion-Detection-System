@@ -1,0 +1,43 @@
+# Streamlit configuration.
+#
+# This file applies BOTH locally and on Streamlit Community Cloud. Anything
+# set here that would hinder local development is called out below, with the
+# environment variable that overrides it.
+#
+# Note: the Python version for a Community Cloud app is NOT set in this file
+# and not in a runtime.txt. It is chosen in the "Python version" dropdown
+# under "Advanced settings" when you deploy. See the README.
+
+[server]
+# Never try to open a local browser; required for a hosted process.
+headless = true
+
+# Megabytes. Kept in step with MAX_FILE_BYTES in nids/validation.py, so the
+# app's own limit and the uploader's limit tell the user the same number.
+maxUploadSize = 200
+
+# Defaults, set explicitly so a future default change cannot silently loosen
+# them on a public deployment.
+enableXsrfProtection = true
+enableCORS = true
+
+[browser]
+# Do not send usage statistics from the deployed app.
+gatherUsageStats = false
+
+[client]
+# Viewers of a public app should not see Python tracebacks: they leak file
+# paths and dependency versions, and mean nothing to the reader. The app
+# catches its own expected failures and shows an explanatory message instead,
+# so this hides only genuinely unhandled errors.
+#
+# While developing locally you want the opposite. Override without editing
+# this file:
+#   PowerShell: $env:STREAMLIT_CLIENT_SHOW_ERROR_DETAILS = "full"
+#   bash:       export STREAMLIT_CLIENT_SHOW_ERROR_DETAILS=full
+showErrorDetails = "none"
+
+[theme]
+base = "light"
+# Matches the benign series colour used by the charts in nids/charts.py.
+primaryColor = "#2c7fb8"

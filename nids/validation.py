@@ -18,7 +18,10 @@ Severity = Literal["error", "warning", "info"]
 
 #: Hard limits. They bound memory use and keep the UI responsive; they are not
 #: security controls.
-MAX_FILE_BYTES = 200 * 1024 * 1024
+# 200 MB, stated the way people read it, and deliberately a little stricter
+# than server.maxUploadSize = 200 in .streamlit/config.toml so this check is
+# the one that reports the problem, with an explanation.
+MAX_FILE_BYTES = 200 * 1000 * 1000
 MAX_ROWS = 500_000
 MAX_COLUMNS = 500
 MIN_ROWS = 50

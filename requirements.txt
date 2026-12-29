@@ -1,11 +1,20 @@
-# Runtime dependencies. Lower bounds are the versions the app was developed
-# and tested against (Python 3.11+); Altair and pyarrow arrive with Streamlit
-# and are not pinned separately.
-streamlit>=1.40
-pandas>=2.2
-numpy>=1.26
-scikit-learn>=1.5
-tabulate>=0.9          # pandas .to_markdown(), used by the Markdown export
+# Pinned to the versions this app was developed and tested against. Every pin
+# below was checked to resolve with binary wheels on CPython 3.12, which is
+# Streamlit Community Cloud's default Python version.
+#
+# Community Cloud ships streamlit already; it is pinned here anyway so a
+# platform upgrade cannot change the app's behaviour without a commit.
+#
+# Use ONE dependency file: Community Cloud reads uv.lock, Pipfile,
+# environment.yml, requirements.txt and pyproject.toml in that order, and
+# having several is ambiguous. This repository uses only requirements.txt.
+streamlit==1.69.0
+pandas==3.0.5
+numpy==2.5.2
+scikit-learn==1.9.0
+tabulate==0.10.0        # pandas .to_markdown(), used by the Markdown export
 
+# Altair and pyarrow arrive as Streamlit dependencies and are not pinned here.
+#
 # Development / test only:
 #   pip install pytest

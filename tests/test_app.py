@@ -53,3 +53,21 @@ def test_requirements_pin_only_what_is_imported():
     # matplotlib and seaborn were dropped in favour of Altair, which ships
     # with Streamlit.
     assert "seaborn" not in names
+
+
+def test_standing_disclaimers_are_warnings_not_errors():
+    """Red read as a failure to the first person who opened the deployed app.
+
+    The disclaimers are permanent notices, so they use st.warning. Genuine
+    failures and the attack prediction keep st.error.
+    """
+    source = APP.read_text(encoding="utf-8")
+    assert 'st.warning(\n        "**Not a network monitor' in source
+    assert 'st.warning("**This is not a security product.**' in source
+    assert "st.error(\n        \"**Not a network monitor" not in source
+
+
+def test_attack_prediction_still_uses_an_error_style():
+    """That one IS a result the reader should notice, not a disclaimer."""
+    source = APP.read_text(encoding="utf-8")
+    assert "st.error(headline)" in source
