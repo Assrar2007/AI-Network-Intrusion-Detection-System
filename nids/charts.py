@@ -98,11 +98,16 @@ def confusion_chart(confusion: pd.DataFrame, title: str) -> alt.Chart:
                         title="Rows"),
         tooltip=["actual", "predicted", "count"],
     )
-    text = base.mark_text(fontSize=15, fontWeight="bold").encode(
+    n = len(order)
+    # Many classes: give each cell a fixed step and shrink the numbers, so the
+    # matrix grows instead of the labels colliding.
+    font = 15 if n <= 4 else (11 if n <= 12 else 8)
+    text = base.mark_text(fontSize=font, fontWeight="bold").encode(
         text=alt.Text("count:Q", format=","),
         color=alt.condition("datum.count > 0", alt.value("#111"), alt.value("#999")),
     )
-    return (heat + text).properties(height=240)
+    height = 240 if n <= 6 else alt.Step(26 if n <= 20 else 18)
+    return (heat + text).properties(height=height)
 
 
 def roc_chart(curve: pd.DataFrame, auc: float) -> alt.Chart:
@@ -188,3 +193,25 @@ def comparison_chart(frame: pd.DataFrame, metric: str = "f1") -> alt.Chart:
         )
         .properties(height=alt.Step(30))
     )
+
+
+def reliability_chart(table: pd.DataFrame) -> alt.Chart:
+    """Mean raw score vs observed positive rate per score bin."""
+    points = (
+        alt.Chart(table, title="Reliability of raw scores (diagonal = calibrated)")
+        .mark_line(point=True, color=ATTACK_COLOR)
+        .encode(
+            x=alt.X("mean_score:Q", title="Mean raw score in bin",
+                    scale=alt.Scale(domain=[0, 1])),
+            y=alt.Y("observed_rate:Q", title="Observed attack rate",
+                    scale=alt.Scale(domain=[0, 1])),
+            tooltip=[alt.Tooltip("mean_score:Q", format=".3f"),
+                     alt.Tooltip("observed_rate:Q", format=".3f"), "rows"],
+        )
+    )
+    diagonal = (
+        alt.Chart(pd.DataFrame({"x": [0, 1], "y": [0, 1]}))
+        .mark_line(strokeDash=[4, 4], color="#888")
+        .encode(x="x:Q", y="y:Q")
+    )
+    return (points + diagonal).properties(height=300)

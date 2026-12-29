@@ -61,6 +61,11 @@ class FlowSchema:
     categorical_features: tuple[str, ...] = ()
     benign_labels: frozenset[str] = field(default_factory=frozenset)
     reference: str = ""
+    #: Columns documented as annotations about a record rather than flow
+    #: measurements (e.g. NSL-KDD's per-record "difficulty" score, derived
+    #: from how many reference classifiers got the record right). They are
+    #: excluded from the features because they encode label information.
+    annotation_columns: tuple[str, ...] = ()
 
     def required_columns(self) -> tuple[str, ...]:
         return tuple(self.required_features) + (self.label_column,)
@@ -105,6 +110,7 @@ NSLKDD_SCHEMA = FlowSchema(
     ),
     categorical_features=("protocol_type", "service", "flag"),
     benign_labels=frozenset({"normal", "benign", "0", "false"}),
+    annotation_columns=("difficulty",),
     reference="https://www.unb.ca/cic/datasets/nsl.html",
 )
 
@@ -140,6 +146,28 @@ NSLKDD_HEADER: tuple[str, ...] = (
     "dst_host_srv_serror_rate", "dst_host_rerror_rate",
     "dst_host_srv_rerror_rate", "label", "difficulty",
 )
+
+
+#: Identifier / bookkeeping columns, by canonical name. These name a specific
+#: host, connection or moment rather than describing flow behaviour, so using
+#: them as features lets a model memorise *who* or *when* instead of learning
+#: behaviour - classic leakage in CIC-style exports, whose files contain
+#: "Flow ID", "Source IP", "Destination IP", "Source Port" and "Timestamp".
+#: They are kept aside as metadata (for group- and time-aware splitting) and
+#: are never fed to the model. "destination_port" is deliberately NOT listed:
+#: it is a documented CIC feature describing the service contacted.
+IDENTIFIER_COLUMNS: frozenset[str] = frozenset({
+    "flow_id", "source_ip", "src_ip", "destination_ip", "dst_ip",
+    "source_port", "src_port", "timestamp", "unnamed_0", "index", "id",
+})
+
+#: Identifier columns that are meaningful grouping keys for a group-aware split.
+GROUP_CANDIDATES: tuple[str, ...] = (
+    "source_ip", "src_ip", "destination_ip", "dst_ip", "flow_id",
+)
+
+#: Identifier columns that are meaningful orderings for a time-aware split.
+TIME_CANDIDATES: tuple[str, ...] = ("timestamp",)
 
 
 def get_schema(key: str) -> FlowSchema:

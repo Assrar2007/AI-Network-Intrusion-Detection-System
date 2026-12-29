@@ -83,3 +83,20 @@ def test_confusion_chart_keeps_the_class_order_of_the_matrix(artefacts):
         for axis in ("x", "y"):
             if "sort" in layer["encoding"][axis]:
                 assert layer["encoding"][axis]["sort"] == order
+
+
+def test_reliability_chart_builds():
+    from nids.charts import reliability_chart
+    table = pd.DataFrame({"mean_score": [0.1, 0.5, 0.9],
+                          "observed_rate": [0.12, 0.4, 0.95], "rows": [10, 10, 10]})
+    assert reliability_chart(table).to_dict()
+
+
+def test_confusion_chart_scales_for_many_classes():
+    import numpy as np
+    from nids.charts import confusion_chart
+    names = [f"class_{i}" for i in range(15)]
+    matrix = pd.DataFrame(np.eye(15, dtype=int), index=pd.Index(names, name="actual"),
+                          columns=pd.Index(names, name="predicted"))
+    spec = confusion_chart(matrix, "many").to_dict()
+    assert spec["height"] == {"step": 26}

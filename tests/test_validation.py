@@ -155,3 +155,99 @@ def test_high_cardinality_categorical_is_dropped():
     assert report.ok
     assert "hostname" not in clean.columns
     assert any(i.code == "high_cardinality_dropped" for i in report.warnings)
+
+
+# --- identifiers, explicit label mapping, leak checks -----------------------
+
+def test_identifier_columns_are_kept_out_of_features():
+    frame = make_frame()
+    frame["Source IP"] = [f"10.0.0.{i % 5}" for i in range(len(frame))]
+    frame["Timestamp"] = pd.date_range("2024-01-01", periods=len(frame), freq="s").astype(str)
+    frame["Flow ID"] = [f"f{i}" for i in range(len(frame))]
+    clean, report = v.validate_dataframe(frame, CICFLOW_SCHEMA)
+    assert report.ok
+    for col in ("source_ip", "timestamp", "flow_id"):
+        assert col not in clean.columns
+        assert col in report.metadata_columns
+    assert "destination_port" in clean.columns  # a documented feature, not an ID
+    assert len(report.metadata) == len(clean)
+    assert any(i.code == "identifiers_excluded" for i in report.issues)
+
+
+def test_identifiers_can_be_kept_when_asked():
+    frame = make_frame()
+    frame["Source IP"] = [f"10.0.0.{i % 5}" for i in range(len(frame))]
+    clean, report = v.validate_dataframe(frame, CICFLOW_SCHEMA,
+                                         exclude_identifiers=False)
+    assert "source_ip" in clean.columns and report.metadata is None
+
+
+def test_metadata_stays_aligned_after_duplicate_removal():
+    frame = make_frame()
+    frame = pd.concat([frame, frame.iloc[:10]], ignore_index=True)
+    frame["Source IP"] = [f"h{i}" for i in range(len(frame))]
+    clean, report = v.validate_dataframe(frame, CICFLOW_SCHEMA)
+    assert report.n_duplicates_removed == 10
+    assert len(report.metadata) == len(clean)
+    assert list(report.metadata.index) == list(clean.index)
+
+
+def test_explicit_benign_values_override_schema_defaults():
+    labels = ["Normal-Traffic"] * 200 + ["PortScan"] * 50 + ["DDoS"] * 50
+    frame = make_frame(label_values=labels)
+    clean, report = v.validate_dataframe(frame, CICFLOW_SCHEMA,
+                                         benign_values=["Normal-Traffic"])
+    assert report.ok
+    assert report.class_counts == {"benign": 200, "attack": 100}
+    assert report.raw_label_mapping == {"Normal-Traffic": 0, "PortScan": 1, "DDoS": 1}
+    assert report.positive_class_name == "attack"
+    assert report.raw_label_counts["PortScan"] == 50
+
+
+def test_benign_selection_absent_from_file_is_an_error():
+    clean, report = v.validate_dataframe(make_frame(), CICFLOW_SCHEMA,
+                                         benign_values=["nothing-like-this"])
+    assert clean is None and report.errors[0].code == "benign_label_absent"
+
+
+def test_collision_error_names_the_original_columns():
+    frame = make_frame()
+    frame["flow duration"] = 1
+    _, report = v.validate_dataframe(frame, CICFLOW_SCHEMA)
+    msg = report.errors[0].message
+    assert "'Flow Duration'" in msg and "'flow duration'" in msg
+
+
+def test_unnamed_punctuation_only_column_is_rejected():
+    frame = make_frame()
+    frame["???"] = 1
+    _, report = v.validate_dataframe(frame, CICFLOW_SCHEMA)
+    assert report.errors[0].code == "unnamed_columns"
+
+
+def test_label_leak_feature_is_flagged():
+    frame = make_frame()
+    frame["leaky"] = (frame["Label"] != "BENIGN").astype(int) * 7
+    _, report = v.validate_dataframe(frame, CICFLOW_SCHEMA)
+    assert "leaky" in report.suspected_label_leaks
+    assert any(i.code == "possible_label_leak" for i in report.issues)
+
+
+def test_nslkdd_difficulty_is_treated_as_annotation():
+    from nids.schema import NSLKDD_HEADER, NSLKDD_SCHEMA
+    rng = np.random.default_rng(0)
+    n = 200
+    data = {c: rng.integers(0, 5, n) for c in NSLKDD_HEADER}
+    data["protocol_type"] = rng.choice(["tcp", "udp"], n)
+    data["service"] = rng.choice(["http", "ftp"], n)
+    data["flag"] = rng.choice(["SF", "S0"], n)
+    data["label"] = ["normal"] * 120 + ["neptune"] * 80
+    clean, report = v.validate_dataframe(pd.DataFrame(data), NSLKDD_SCHEMA)
+    assert report.ok and "difficulty" not in clean.columns
+    assert "difficulty" in report.metadata_columns
+
+
+def test_two_label_multiclass_warns_about_positive_class():
+    _, report = v.validate_dataframe(make_frame(), CICFLOW_SCHEMA,
+                                     binary_labels=False)
+    assert any(i.code == "two_label_multiclass" for i in report.issues)

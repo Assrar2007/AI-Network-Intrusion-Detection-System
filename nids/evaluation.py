@@ -17,6 +17,7 @@ from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
     balanced_accuracy_score,
+    brier_score_loss,
     confusion_matrix,
     f1_score,
     matthews_corrcoef,
@@ -48,7 +49,22 @@ METRIC_GLOSSARY: dict[str, str] = {
               "attack base rate, not to 0.5.",
     "mcc": "Matthews correlation coefficient: a single balanced score from "
            "-1 to 1, where 0 is chance.",
+    "brier": "Mean squared gap between the raw positive-class score and the "
+             "0/1 outcome. Lower is better; compare it with the reference "
+             "that always predicts the base rate.",
 }
+
+#: Shown wherever binary precision / recall / F1 are reported.
+BINARY_METRIC_NOTE = (
+    "Binary problem: precision, recall and F1 are computed for the positive "
+    "class (attack) only."
+)
+MULTICLASS_METRIC_NOTE = (
+    "Multi-class problem: precision, recall and F1 are macro averages - every "
+    "class counts equally regardless of size, so a rare class that is always "
+    "missed pulls them down. ROC and precision-recall curves are binary-only "
+    "and are not shown."
+)
 
 
 @dataclass
@@ -158,6 +174,12 @@ def evaluate(
     result.positive_rate = float(np.mean(y_true == positive_class)) if binary else 0.0
     result.per_class = _per_class_frame(y_true, y_pred, names)
     result.confusion = _confusion_frame(y_true, y_pred, names)
+    if binary:
+        result.notes.append(BINARY_METRIC_NOTE.replace(
+            "(attack)", f"({names.get(positive_class, positive_class)})"))
+    else:
+        result.notes.append(MULTICLASS_METRIC_NOTE)
+    result.notes.extend(_undefined_metric_notes(y_true, y_pred, names))
 
     if binary and y_score is not None and len(np.unique(y_true)) == 2:
         score = np.asarray(y_score, dtype="float64")
@@ -170,6 +192,11 @@ def evaluate(
         result.notes.append(
             f"The attack base rate on this split is {result.positive_rate:.2%}; "
             "a model with no skill scores a PR-AUC of about that value."
+        )
+    elif binary and y_score is not None:
+        result.notes.append(
+            "Only one class is present in this split, so ROC-AUC and PR-AUC "
+            "are undefined and are not reported."
         )
     elif binary and y_score is None:
         result.notes.append(
@@ -185,6 +212,25 @@ def evaluate(
     return result
 
 
+def _undefined_metric_notes(y_true, y_pred, names: dict[int, str]) -> list[str]:
+    """Say where a metric is undefined and was reported as 0 instead."""
+    notes = []
+    absent = [names[c] for c in sorted(names) if not np.any(y_true == c)]
+    never = [names[c] for c in sorted(names)
+             if np.any(y_true == c) and not np.any(y_pred == c)]
+    if absent:
+        notes.append(
+            "No rows of class(es) " + ", ".join(absent) + " in this split: "
+            "their recall is undefined and is shown as 0."
+        )
+    if never:
+        notes.append(
+            "The model never predicted class(es) " + ", ".join(never) + ": "
+            "their precision is undefined and is shown as 0."
+        )
+    return notes
+
+
 def evaluate_model(
     model,
     X: pd.DataFrame,
@@ -197,12 +243,8 @@ def evaluate_model(
     from .training import MODEL_CHOICES
 
     y_pred = model.predict(X)
-    proba = model.predict_proba(X)
-    y_score = None
-    if proba is not None and proba.shape[1] == 2:
-        classes = list(getattr(model.pipeline[-1], "classes_", [0, 1]))
-        if 1 in classes:
-            y_score = proba[:, classes.index(1)]
+    y_score = model.positive_scores(X)
+    positive = getattr(model, "positive_class", 1)
 
     return evaluate(
         y, y_pred,
@@ -213,6 +255,7 @@ def evaluate_model(
         dataset_name=model.dataset_name,
         is_synthetic=model.is_synthetic,
         class_names=model.class_names,
+        positive_class=1 if positive is None else positive,
     )
 
 
@@ -221,26 +264,33 @@ def comparison_table(results: list[EvaluationResult]) -> pd.DataFrame:
     rows = []
     for res in results:
         row = {"model": res.model_label, "split": res.split_name,
-               "rows": res.n_rows}
+               "rows": res.n_rows, "dataset": res.dataset_name,
+               "dataset_is_synthetic": res.is_synthetic}
         row.update({k: round(v, 4) for k, v in res.headline.items()})
         rows.append(row)
     return pd.DataFrame(rows)
 
 
 def threshold_table(
-    y_true, y_score, *, positive_class: int = 1, steps: int = 19
+    y_true, y_score, *, positive_class: int = 1, negative_class: int | None = None,
+    steps: int = 19,
 ) -> pd.DataFrame:
-    """Precision/recall/F1 across decision thresholds.
+    """Precision/recall/F1 and error counts across decision thresholds.
 
-    The default 0.5 cut-off is rarely the right operating point: raising it
-    trades recall for precision (fewer false alarms, more missed attacks).
+    There is no universally correct threshold: raising it trades recall for
+    precision (fewer false alarms, more missed attacks), and the right balance
+    depends on the cost of each error where the model would be used. Choose it
+    on the validation split, never on the test split.
     """
     y_true = np.asarray(y_true)
     y_score = np.asarray(y_score, dtype="float64")
+    if negative_class is None:
+        negative_class = 1 - positive_class
+    is_pos = y_true == positive_class
     rows = []
     for threshold in np.linspace(0.05, 0.95, steps):
-        y_pred = np.where(y_score >= threshold, positive_class,
-                          1 - positive_class)
+        flagged = y_score >= threshold
+        y_pred = np.where(flagged, positive_class, negative_class)
         rows.append({
             "threshold": round(float(threshold), 3),
             "precision": round(float(precision_score(
@@ -249,6 +299,74 @@ def threshold_table(
                 y_true, y_pred, pos_label=positive_class, zero_division=0)), 4),
             "f1": round(float(f1_score(
                 y_true, y_pred, pos_label=positive_class, zero_division=0)), 4),
-            "flagged": int(np.sum(y_pred == positive_class)),
+            "flagged": int(np.sum(flagged)),
+            "true_positives": int(np.sum(flagged & is_pos)),
+            "false_positives": int(np.sum(flagged & ~is_pos)),
+            "false_negatives": int(np.sum(~flagged & is_pos)),
+            "true_negatives": int(np.sum(~flagged & ~is_pos)),
         })
     return pd.DataFrame(rows)
+
+
+@dataclass
+class CalibrationCheck:
+    """How well raw positive-class scores match observed frequencies.
+
+    This *evaluates* the scores; it does not calibrate them. A small Brier
+    score and a reliability curve near the diagonal on one split are weak
+    evidence; they do not make the scores trustworthy likelihoods elsewhere.
+    """
+
+    split_name: str
+    n_rows: int
+    brier: float
+    brier_reference: float
+    table: pd.DataFrame
+    notes: list[str] = field(default_factory=list)
+
+
+#: Minimum rows and positives for a calibration check to be shown at all.
+MIN_CALIBRATION_ROWS = 100
+MIN_CALIBRATION_POSITIVES = 20
+
+
+def calibration_check(
+    y_true, y_score, *, positive_class: int = 1, split_name: str,
+    n_bins: int = 10,
+) -> CalibrationCheck | None:
+    """Brier score and a quantile-binned reliability table, when valid.
+
+    Returns ``None`` when the split is too small, has one class only, or has
+    too few positives for bin frequencies to mean anything.
+    """
+    y_true = np.asarray(y_true)
+    score = np.asarray(y_score, dtype="float64")
+    target = (y_true == positive_class).astype(int)
+    n_pos = int(target.sum())
+    if (len(target) < MIN_CALIBRATION_ROWS or n_pos < MIN_CALIBRATION_POSITIVES
+            or n_pos == len(target)):
+        return None
+    base = float(target.mean())
+    brier = float(brier_score_loss(target, score))
+    reference = float(np.mean((base - target) ** 2))
+    bins = pd.qcut(score, q=min(n_bins, len(np.unique(score))), duplicates="drop")
+    frame = pd.DataFrame({"score": score, "outcome": target, "bin": bins})
+    table = (
+        frame.groupby("bin", observed=True)
+        .agg(mean_score=("score", "mean"), observed_rate=("outcome", "mean"),
+             rows=("outcome", "size"))
+        .reset_index(drop=True)
+        .round(4)
+    )
+    check = CalibrationCheck(split_name, len(target), brier, reference, table)
+    check.notes.append(
+        "These are the estimator's raw scores, not calibrated probabilities. "
+        "Points far from the diagonal mean a score of, say, 0.8 does not "
+        "correspond to an 80% observed rate on this split."
+    )
+    if brier >= reference:
+        check.notes.append(
+            "The Brier score is no better than always predicting the base "
+            "rate; the scores carry little usable probability information."
+        )
+    return check

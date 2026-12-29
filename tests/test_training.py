@@ -112,3 +112,28 @@ def test_categorical_features_are_handled_end_to_end():
     model = train_model(split, TrainingConfig(n_estimators=20),
                         categorical=["protocol_type"])
     assert len(model.predict(split.X_test)) == len(split.X_test)
+
+
+def test_trained_model_records_provenance_and_training_ranges(clean_frame):
+    from nids.splitting import split_dataset as _split
+    split = _split(clean_frame, random_state=4)
+    model = train_model(split, TrainingConfig(n_estimators=5,
+                                              dataset_fingerprint="abc"),
+                        raw_label_mapping={"BENIGN": 0, "X": 1})
+    assert model.dataset_fingerprint == "abc"
+    assert model.split_strategy == "random"
+    assert model.n_rows_used == len(clean_frame)
+    feat = split.feature_names[0]
+    assert model.feature_ranges[feat].maximum == split.X_train[feat].max()
+    assert model.positive_scores(split.X_test).shape == (len(split.X_test),)
+
+
+def test_positive_scores_absent_for_multiclass(clean_frame):
+    from nids.splitting import split_dataset as _split
+    frame = clean_frame.copy()
+    frame.loc[frame.index[:100], "label"] = 2
+    split = _split(frame)
+    model = train_model(split, TrainingConfig(n_estimators=5),
+                        class_names={0: "a", 1: "b", 2: "c"})
+    assert model.positive_class is None
+    assert model.positive_scores(split.X_test) is None

@@ -126,3 +126,74 @@ def test_evaluate_model_and_comparison_table(clean_frame):
     table = comparison_table([val, test])
     assert len(table) == 2
     assert {"model", "split", "accuracy", "f1"} <= set(table.columns)
+
+
+# --- explicit metric behaviour, thresholds, calibration ----------------------
+
+from nids.evaluation import calibration_check  # noqa: E402
+
+
+def test_threshold_table_reports_error_counts():
+    y = np.array([0, 0, 0, 1, 1])
+    score = np.array([0.1, 0.4, 0.7, 0.6, 0.9])
+    table = threshold_table(y, score, steps=19)
+    row = table.loc[table["threshold"] == 0.5].iloc[0]
+    assert row["true_positives"] == 2 and row["false_positives"] == 1
+    assert row["false_negatives"] == 0 and row["true_negatives"] == 2
+    totals = table[["true_positives", "false_positives",
+                    "false_negatives", "true_negatives"]].sum(axis=1)
+    assert (totals == len(y)).all()
+    # Raising the threshold never increases false alarms.
+    assert table["false_positives"].is_monotonic_decreasing
+
+
+def test_undefined_metrics_are_explained():
+    y = np.array([0, 0, 1, 1])
+    pred = np.array([0, 0, 0, 0])
+    res = evaluate(y, pred, model_label="m", split_name="test",
+                   dataset_name="d", is_synthetic=False)
+    assert any("never predicted" in n for n in res.notes)
+
+
+def test_single_class_split_skips_auc_with_a_note():
+    y = np.zeros(10, dtype=int)
+    res = evaluate(y, y, y_score=np.linspace(0, 1, 10), model_label="m",
+                   split_name="test", dataset_name="d", is_synthetic=False)
+    assert "roc_auc" not in res.headline
+    assert any("undefined" in n for n in res.notes)
+
+
+def test_multiclass_metrics_are_macro_and_labelled():
+    y = np.array([0, 1, 2, 2, 1, 0])
+    pred = np.array([0, 1, 2, 1, 1, 0])
+    names = {0: "benign", 1: "dos", 2: "scan"}
+    res = evaluate(y, pred, model_label="m", split_name="test",
+                   dataset_name="d", is_synthetic=False, class_names=names)
+    assert res.roc_curve is None and "roc_auc" not in res.headline
+    assert any("macro" in n for n in res.notes)
+    assert res.confusion.shape == (3, 3)
+
+
+def test_calibration_check_requires_enough_data():
+    assert calibration_check([0, 1] * 10, [0.5] * 20, split_name="v") is None
+
+
+def test_calibration_check_brier_and_reliability():
+    rng = np.random.default_rng(0)
+    score = rng.random(2000)
+    y = (rng.random(2000) < score).astype(int)  # well calibrated by design
+    check = calibration_check(y, score, split_name="validation")
+    assert check is not None
+    assert check.brier < check.brier_reference
+    assert check.table["rows"].sum() == 2000
+    assert (abs(check.table["mean_score"] - check.table["observed_rate"]) < 0.1).all()
+    assert any("not calibrated" in n for n in check.notes)
+
+
+def test_comparison_table_carries_synthetic_flag(clean_frame):
+    split = split_dataset(clean_frame, random_state=1)
+    model = train_model(split, TrainingConfig(n_estimators=10),
+                        dataset_name="demo", is_synthetic=True)
+    table = comparison_table([evaluate_model(model, split.X_test, split.y_test,
+                                             split_name="test")])
+    assert bool(table["dataset_is_synthetic"].iloc[0]) is True

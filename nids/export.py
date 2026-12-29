@@ -30,8 +30,49 @@ GENERAL_CAVEAT = (
 )
 
 
+SCORE_CAVEAT = (
+    "score_* values are the estimator's raw, uncalibrated outputs. They rank "
+    "rows; they are not probabilities that an intrusion occurred."
+)
+
+
 def _timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _versions() -> dict[str, str]:
+    import sklearn
+
+    from . import __version__
+    return {"nids": __version__, "scikit-learn": sklearn.__version__,
+            "pandas": pd.__version__, "numpy": np.__version__}
+
+
+def run_provenance(model: TrainedModel) -> dict:
+    """Everything needed to identify, and re-run, the evaluation."""
+    names = model.class_names
+    return {
+        "dataset": model.dataset_name,
+        "dataset_is_synthetic": model.is_synthetic,
+        "data_origin": ("synthetic / generated - not real traffic"
+                        if model.is_synthetic else "user-supplied file"),
+        "dataset_fingerprint": model.dataset_fingerprint,
+        "rows_used": model.n_rows_used,
+        "split_sizes": model.split_sizes,
+        "split_strategy": model.split_strategy,
+        "split_column": model.split_column or None,
+        "stratified_split": model.stratified,
+        "split_notes": list(model.split_notes),
+        "random_seed": model.config.random_state,
+        "config_fingerprint": model.fingerprint,
+        "class_names": {str(k): v for k, v in names.items()},
+        "positive_class": (names.get(model.positive_class)
+                           if model.positive_class is not None else None),
+        "raw_label_mapping": {k: names.get(v, v)
+                              for k, v in model.raw_label_mapping.items()},
+        "software_versions": _versions(),
+        "live_traffic": "not implemented",
+    }
 
 
 def results_json(
@@ -39,11 +80,17 @@ def results_json(
     results: list[EvaluationResult],
     *,
     extra: dict | None = None,
+    baseline_results: list[EvaluationResult] | None = None,
+    resampling=None,
+    calibration=None,
+    diagnostics: dict | None = None,
 ) -> bytes:
     """A machine-readable record of one run: settings, split, metrics."""
+    all_results = list(results) + list(baseline_results or [])
     payload = {
         "generated_utc": _timestamp(),
         "tool": "AI Network Intrusion Detection System (educational)",
+        "provenance": run_provenance(model),
         "dataset": model.dataset_name,
         "dataset_is_synthetic": model.is_synthetic,
         "split_sizes": model.split_sizes,
@@ -66,11 +113,31 @@ def results_json(
                 ),
                 "notes": r.notes,
             }
-            for r in results
+            for r in all_results
         ],
         "caveats": [GENERAL_CAVEAT]
                    + ([SYNTHETIC_WARNING] if model.is_synthetic else []),
     }
+    if resampling is not None:
+        payload["repeated_resampling"] = {
+            "scheme": resampling.scheme,
+            "folds": resampling.n_folds_run,
+            "rows": resampling.n_rows,
+            "subsampled": resampling.subsampled,
+            "summary": resampling.summary.to_dict("records"),
+            "notes": resampling.notes,
+        }
+    if calibration is not None:
+        payload["score_calibration_check"] = {
+            "split": calibration.split_name,
+            "rows": calibration.n_rows,
+            "brier": round(calibration.brier, 6),
+            "brier_base_rate_reference": round(calibration.brier_reference, 6),
+            "reliability": calibration.table.to_dict("records"),
+            "notes": calibration.notes,
+        }
+    if diagnostics:
+        payload["data_diagnostics"] = diagnostics
     if extra:
         payload["extra"] = extra
     return json.dumps(payload, indent=2, default=str).encode("utf-8")
@@ -118,8 +185,12 @@ def predictions_csv(
         f"# generated_utc={_timestamp()}\n"
         f"# dataset={model.dataset_name}\n"
         f"# dataset_is_synthetic={model.is_synthetic}\n"
+        f"# dataset_fingerprint={model.dataset_fingerprint}\n"
         f"# model={model.config.model_key} fingerprint={model.fingerprint}\n"
+        f"# split_strategy={model.split_strategy} seed={model.config.random_state}\n"
+        f"# features_included={include_features}\n"
         f"# caveat={GENERAL_CAVEAT}\n"
+        f"# scores={SCORE_CAVEAT}\n"
     )
     if model.is_synthetic:
         header += f"# warning={SYNTHETIC_WARNING}\n"
@@ -127,19 +198,35 @@ def predictions_csv(
 
 
 def report_markdown(
-    model: TrainedModel, results: list[EvaluationResult]
+    model: TrainedModel,
+    results: list[EvaluationResult],
+    *,
+    baseline_results: list[EvaluationResult] | None = None,
+    resampling=None,
+    calibration=None,
 ) -> bytes:
     """A short human-readable results summary naming the dataset and split."""
     from .evaluation import comparison_table
 
+    prov = run_provenance(model)
     lines = [
         "# Evaluation summary",
         "",
+    ]
+    if model.is_synthetic:
+        lines += [f"> **{SYNTHETIC_WARNING}**", ""]
+    lines += [
         f"- Generated (UTC): {_timestamp()}",
         f"- Dataset: **{model.dataset_name}**",
         f"- Data origin: **{'synthetic / generated' if model.is_synthetic else 'user-supplied file'}**",
-        f"- Split: {model.split_sizes} "
-        f"({'stratified' if model.stratified else 'not stratified'})",
+        f"- Dataset fingerprint: `{model.dataset_fingerprint or 'n/a'}`; "
+        f"rows used: {model.n_rows_used:,}",
+        f"- Split: {model.split_sizes}, strategy **{model.split_strategy}**"
+        + (f" on `{model.split_column}`" if model.split_column else "")
+        + f" ({'stratified' if model.stratified else 'not stratified'})",
+        f"- Classes: {prov['class_names']}; positive class: "
+        f"{prov['positive_class'] or 'n/a (multi-class)'}",
+        f"- Raw label mapping: {prov['raw_label_mapping'] or 'n/a'}",
         f"- Model: {model.config.model_key} (settings fingerprint "
         f"`{model.fingerprint}`, seed {model.config.random_state})",
         f"- Features ({len(model.feature_names)}): "
@@ -147,8 +234,28 @@ def report_markdown(
         "",
         "## Metrics",
         "",
-        comparison_table(results).to_markdown(index=False),
+        comparison_table(list(results) + list(baseline_results or [])
+                         ).drop(columns=["dataset", "dataset_is_synthetic"]
+                                ).to_markdown(index=False),
         "",
+    ]
+    if resampling is not None:
+        lines += [
+            f"## Repeated resampling ({resampling.scheme}, "
+            f"{resampling.n_folds_run} folds, {resampling.n_rows:,} "
+            "development rows; test split not used)",
+            "",
+            resampling.summary.to_markdown(index=False),
+            "",
+        ] + [f"- {n}" for n in resampling.notes] + [""]
+    if calibration is not None:
+        lines += [
+            f"## Score calibration check ({calibration.split_name} split)",
+            "",
+            f"- Brier score {calibration.brier:.4f} vs base-rate reference "
+            f"{calibration.brier_reference:.4f}",
+        ] + [f"- {n}" for n in calibration.notes] + [""]
+    lines += [
         "## Caveats",
         "",
         f"- {GENERAL_CAVEAT}",
@@ -160,5 +267,6 @@ def report_markdown(
         "rows of a CSV file.",
         "- Scores are measured on one dataset and one split; they do not "
         "transfer to other networks, time periods or attack types.",
+        f"- {SCORE_CAVEAT}",
     ]
     return ("\n".join(lines) + "\n").encode("utf-8")

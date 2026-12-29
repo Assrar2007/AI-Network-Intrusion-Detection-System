@@ -12,7 +12,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from .schema import FlowSchema, is_benign, normalise_columns
+from .schema import IDENTIFIER_COLUMNS, FlowSchema, is_benign, normalise_columns, normalise_name
 
 Severity = Literal["error", "warning", "info"]
 
@@ -55,6 +55,18 @@ class ValidationReport:
     n_duplicates_removed: int = 0
     n_rows_dropped_missing_label: int = 0
     n_nonfinite_cells: int = 0
+    #: Raw label value -> integer class, for every raw value observed.
+    raw_label_mapping: dict[str, int] = field(default_factory=dict)
+    #: Row count per raw label value, before mapping.
+    raw_label_counts: dict[str, int] = field(default_factory=dict)
+    #: Name of the class treated as "positive" (binary mode only).
+    positive_class_name: str | None = None
+    #: Identifier / annotation columns kept out of the features.
+    metadata_columns: list[str] = field(default_factory=list)
+    #: Values of `metadata_columns`, row-aligned with the cleaned frame.
+    metadata: pd.DataFrame | None = None
+    #: Features that on their own determine the label exactly.
+    suspected_label_leaks: list[str] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
 
     def add(self, severity: Severity, code: str, message: str) -> None:
@@ -108,6 +120,8 @@ def validate_dataframe(
     label_column: str | None = None,
     drop_duplicates: bool = True,
     binary_labels: bool = True,
+    benign_values: list[str] | tuple[str, ...] | None = None,
+    exclude_identifiers: bool = True,
 ) -> tuple[pd.DataFrame | None, ValidationReport]:
     """Validate and clean `frame` against `schema`.
 
@@ -117,6 +131,15 @@ def validate_dataframe(
     The cleaning here is dataset-wide and label-independent (renaming, type
     coercion, duplicate removal). No imputation or scaling happens at this
     stage; those are fitted on the training split only, in `preprocessing`.
+
+    `benign_values` lists the raw label values that map to class 0 in binary
+    mode; when omitted, the schema's documented benign labels are used. Every
+    other raw value maps to class 1 ("attack"), and the full raw-to-class
+    mapping is recorded in the report.
+
+    With `exclude_identifiers` (the default), identifier columns such as IP
+    addresses, flow IDs and timestamps, and the schema's annotation columns,
+    are kept out of the features and returned in `report.metadata`.
     """
     report = ValidationReport(schema_key=schema.key)
     report.n_rows_in = len(frame)
@@ -135,17 +158,29 @@ def validate_dataframe(
         return None, report
 
     work = frame.copy()
+    original = [str(c) for c in work.columns]
     work.columns = normalise_columns(work.columns)
+
+    empty = [o for o, c in zip(original, work.columns) if not c]
+    if empty:
+        report.add("error", "unnamed_columns",
+                   f"{len(empty)} column name(s) contain no letters or digits "
+                   "and cannot be matched. Rename them and upload again.")
+        return None, report
 
     if len(set(work.columns)) != len(work.columns):
         dupes = sorted({c for c in work.columns if list(work.columns).count(c) > 1})
+        sources = [
+            f"{d} <- " + " / ".join(repr(o[:40]) for o, c in zip(original, work.columns) if c == d)
+            for d in dupes[:5]
+        ]
         report.add("error", "duplicate_columns",
-                   f"Columns collide after normalisation: {', '.join(dupes)}.")
+                   "Columns collide after normalisation (names are compared "
+                   "case- and punctuation-insensitively): " + "; ".join(sources)
+                   + ". Rename one of each pair and upload again.")
         return None, report
 
-    target = (label_column or schema.label_column)
-    from .schema import normalise_name
-    target = normalise_name(target)
+    target = normalise_name(label_column or schema.label_column)
     report.label_column = target
 
     if target not in work.columns:
@@ -177,15 +212,40 @@ def validate_dataframe(
         return None, report
 
     raw_values = labels_raw.astype(str).str.strip()
+    report.raw_label_counts = {
+        str(k): int(v) for k, v in raw_values.value_counts().items()
+    }
     if binary_labels:
-        mapped = (~raw_values.map(lambda v: is_benign(v, schema))).astype("int64")
+        if benign_values:
+            chosen = {normalise_name(v) for v in benign_values}
+            benign_mask = raw_values.map(normalise_name).isin(chosen)
+            if not benign_mask.any():
+                report.add("error", "benign_label_absent",
+                           "None of the selected benign label values occur in "
+                           "the label column.")
+                return None, report
+            source = "your selection"
+        else:
+            benign_mask = raw_values.map(lambda v: is_benign(v, schema))
+            source = f"the {schema.title} defaults"
+        mapped = (~benign_mask).astype("int64")
         report.label_mapping = {"benign": 0, "attack": 1}
+        report.positive_class_name = "attack"
         class_names = {0: "benign", 1: "attack"}
-        observed = sorted(raw_values.unique())
+        raw_map = (
+            pd.DataFrame({"raw": raw_values, "cls": mapped})
+            .drop_duplicates("raw").set_index("raw")["cls"]
+        )
+        report.raw_label_mapping = {str(k): int(v) for k, v in raw_map.items()}
+        benign_raw = sorted(k for k, v in report.raw_label_mapping.items() if v == 0)
+        attack_raw = sorted(k for k, v in report.raw_label_mapping.items() if v == 1)
         report.add("info", "label_mapping",
-                   f"{len(observed)} distinct raw label value(s) mapped to "
-                   f"benign/attack: {', '.join(observed[:12])}"
-                   + (" ..." if len(observed) > 12 else ""))
+                   f"Binary mapping from {source}. benign (class 0): "
+                   f"{', '.join(benign_raw[:12]) or 'none'}"
+                   + (" ..." if len(benign_raw) > 12 else "")
+                   + f". attack (class 1, the positive class): "
+                   f"{', '.join(attack_raw[:12]) or 'none'}"
+                   + (" ..." if len(attack_raw) > 12 else "") + ".")
     else:
         categories = sorted(raw_values.unique())
         if len(categories) > 50:
@@ -196,10 +256,36 @@ def validate_dataframe(
         lookup = {name: idx for idx, name in enumerate(categories)}
         mapped = raw_values.map(lookup).astype("int64")
         report.label_mapping = lookup
+        report.raw_label_mapping = dict(lookup)
+        if len(categories) == 2:
+            report.add("info", "two_label_multiclass",
+                       "Only two label values exist. In multi-class mode the "
+                       f"second alphabetically ({categories[1]}) is treated as "
+                       "class 1 for precision/recall; switch on benign/attack "
+                       "mapping to choose the positive class explicitly.")
         class_names = {v: k for k, v in lookup.items()}
 
-    # ---- features -----------------------------------------------------
+    # ---- identifiers / annotations -------------------------------------
     feature_frame = work.drop(columns=[target])
+    metadata = pd.DataFrame(index=feature_frame.index)
+    if exclude_identifiers:
+        excluded = [
+            c for c in feature_frame.columns
+            if c in IDENTIFIER_COLUMNS or c in schema.annotation_columns
+        ]
+        if excluded:
+            metadata = feature_frame[excluded].copy()
+            feature_frame = feature_frame.drop(columns=excluded)
+            report.metadata_columns = excluded
+            report.add("info", "identifiers_excluded",
+                       f"Kept {len(excluded)} identifier/annotation column(s) "
+                       f"out of the features: {', '.join(excluded)}. They name "
+                       "hosts, connections, times or label annotations rather "
+                       "than flow behaviour, and would let a model memorise "
+                       "them. They remain available for group- or time-aware "
+                       "splitting.")
+
+    # ---- features -----------------------------------------------------
     categorical = [c for c in schema.categorical_features if c in feature_frame.columns]
     # pandas >= 3 gives text columns a dedicated string dtype rather than
     # object, so test for "not numeric" instead of for object dtype.
@@ -261,7 +347,9 @@ def validate_dataframe(
 
     if drop_duplicates:
         before = len(cleaned)
-        cleaned = cleaned.drop_duplicates().reset_index(drop=True)
+        keep = ~cleaned.duplicated()
+        cleaned = cleaned.loc[keep]
+        metadata = metadata.loc[keep]
         removed = before - len(cleaned)
         report.n_duplicates_removed = removed
         if removed:
@@ -269,6 +357,9 @@ def validate_dataframe(
                        f"Removed {removed:,} exactly duplicated rows "
                        f"({removed / before:.1%} of the file). Duplicates left "
                        "in place leak between splits and inflate scores.")
+
+    cleaned = cleaned.reset_index(drop=True)
+    metadata = metadata.reset_index(drop=True)
 
     counts = cleaned["label"].value_counts().sort_index()
     report.class_counts = {
@@ -301,8 +392,38 @@ def validate_dataframe(
                    "is meaningless here - read recall and PR-AUC instead, and "
                    "consider balanced class weights.")
 
+    report.suspected_label_leaks = _label_leak_candidates(cleaned)
+    if report.suspected_label_leaks:
+        report.add("warning", "possible_label_leak",
+                   "These feature(s) on their own determine the label exactly: "
+                   + ", ".join(report.suspected_label_leaks[:10])
+                   + ". That is either genuinely trivial data or a column that "
+                   "encodes the label; check before trusting high scores.")
+
     report.n_rows_out = len(cleaned)
+    report.metadata = metadata if report.metadata_columns else None
     report.n_features = len(cleaned.columns) - 1
     report.feature_names = [c for c in cleaned.columns if c != "label"]
     report.categorical_features = categorical
     return cleaned, report
+
+
+def _label_leak_candidates(cleaned: pd.DataFrame, max_values: int = 50) -> list[str]:
+    """Low-cardinality features whose every value maps to exactly one label.
+
+    Only columns with few distinct values are checked: a continuous feature is
+    trivially "pure" when almost every value is unique, which says nothing.
+    """
+    out = []
+    labels = cleaned["label"]
+    for col in cleaned.columns:
+        if col == "label":
+            continue
+        series = cleaned[col]
+        n_unique = series.nunique(dropna=True)
+        if n_unique < 2 or n_unique > max_values or n_unique > len(series) // 5:
+            continue
+        purity = labels.groupby(series, dropna=True).nunique()
+        if (purity == 1).all():
+            out.append(col)
+    return out

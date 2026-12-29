@@ -135,12 +135,17 @@ $env:STREAMLIT_CLIENT_SHOW_ERROR_DETAILS = "full"
 1. **Data** — generate the synthetic demo set, or upload a labelled flow CSV.
    The file is parsed, validated and cleaned; every problem found is reported
    in plain language.
-2. **Explore** — class balance, per-feature summary statistics, distributions
+2. **Explore** — the raw-label-to-class mapping, read-only duplicate
+   diagnostics, class balance, per-feature summary statistics, distributions
    and box plots split by class, and a feature correlation matrix.
-3. **Train & evaluate** — choose a model and its settings, split the data,
-   fit, and read the results against two trivial baselines.
+3. **Train & evaluate** — choose a model, a split strategy (random, by group
+   or by time) and its settings. Then fit and read the results: the trivial
+   baselines on the same split, repeated resampling of the development rows,
+   a threshold sweep with false-positive and false-negative counts, and a
+   calibration check of the raw scores.
 4. **Analyse a flow** — score one hand-entered flow record against the trained
-   model's exact feature schema.
+   model's exact feature schema. Inputs show the training-split range of each
+   feature, and values outside it are flagged.
 5. **Export** — download metrics, a full run record, a Markdown summary and
    per-row predictions.
 
@@ -173,12 +178,39 @@ and reports:
   missing values, then imputed later from the training split only);
 - **exact duplicate rows** (removed by default — duplicates that straddle a
   split leak between train and test and inflate every score);
+- **identifier columns** — `flow_id`, `source_ip`/`src_ip`,
+  `destination_ip`/`dst_ip`, `source_port`/`src_port`, `timestamp` and index
+  columns. These are kept out of the features by default, so a model cannot
+  memorise hosts or capture times. They stay available as metadata for group-
+  or time-aware splits. `destination_port` is a documented CIC feature and
+  stays a feature. NSL-KDD's `difficulty` column is a per-record annotation
+  derived from reference classifiers, so it is excluded too;
+- **possible label leaks** — any low-cardinality feature that on its own
+  determines the label exactly gets a warning;
+- column names that are empty after normalisation, and collisions. The error
+  names the original columns that collided;
 - columns with no usable values, constant columns, and categorical columns
   with more than 100 distinct values (dropped);
 - severe class imbalance, with a pointer to recall and PR-AUC.
 
-Labels map to benign/attack by default (`BENIGN`, `normal`, `0`, `false` → benign);
-multi-class mode keeps every distinct label instead.
+**Label mapping is explicit.** In benign/attack mode you choose which raw label
+values count as benign. The defaults are the schema's documented benign labels
+(`BENIGN`, `normal`, `0`, `false`). Every other value becomes `attack`, which
+is the **positive class** for precision, recall, PR-AUC and threshold analysis.
+The full raw-value-to-class mapping is shown on the Explore page and written
+into every export. Multi-class mode keeps every distinct label instead. Its
+metrics are macro-averaged, it has no positive class, and it does not show ROC,
+PR or threshold views.
+
+**Duplicate diagnostics** on the Explore page are read-only. They count:
+
+- feature-identical rows with different labels;
+- near-duplicates, meaning rows that become identical when numeric features
+  are rounded to 3 significant digits. This is a hint, and the count depends
+  on the rounding.
+
+After training, the app also counts validation and test rows whose feature
+vector also appears in the training split.
 
 ## Model and evaluation choices
 
@@ -189,8 +221,9 @@ baselines has learned nothing, so they are fitted and shown alongside it on
 the same split.
 
 **Reproducibility.** A `TrainingConfig` holds everything that determines a run
-— model, hyper-parameters, split fractions, seed — and hashes to a short
-*fingerprint* shown in the UI and written into every export. Changing the data
+— model, hyper-parameters, split fractions, split strategy and column, seed,
+and a content hash of the cleaned dataset. It hashes to a short *fingerprint*
+shown in the UI and written into every export. Changing the data
 or any setting changes the fingerprint and marks the cached model stale rather
 than silently serving old results.
 
@@ -200,11 +233,19 @@ than silently serving old results.
 - Imputation, scaling and one-hot encoding live inside a scikit-learn
   `Pipeline`, fitted on the training split only and applied unchanged
   elsewhere.
-- Splits are stratified when every class is large enough, and fall back to a
-  plain random split with an explicit warning when they are not.
+- **Three split strategies.** *Random* is stratified when every class is
+  large enough; otherwise it falls back to a plain random split with a
+  warning. *By group* keeps every row with the same value of an identifier
+  column (for example a source IP) in a single split. *By time* orders rows by
+  `timestamp` and holds out the latest rows. Group and time splits are offered
+  only when the file actually has such a column; groups are never inferred.
+  Group split sizes follow group sizes, so they only approximate the
+  requested shares. The app notes when a class is missing from a split.
 - The validation split is for comparing settings; the test split is scored
-  once at the end. The UI says so, because repeatedly retraining and keeping
-  the best test score destroys the estimate.
+  once at the end. The UI counts how many times you have trained on the
+  current dataset and warns from the second run, because keeping the best
+  test score destroys the estimate. Threshold inspection on the test split
+  carries the same warning.
 - Feature names and order are stored on the trained model; prediction
   reindexes to that order and raises if a trained feature is absent, so
   columns cannot silently shift between training and inference.
@@ -223,9 +264,44 @@ reports:
 | ROC-AUC | Probability an attack scores above a benign flow. Stays optimistic under heavy imbalance. |
 | PR-AUC | Area under the precision-recall curve. The honest summary when attacks are rare — compare it to the attack base rate, not to 0.5. |
 
-Also shown: per-class precision/recall/F1/support, a confusion matrix, ROC and
-precision-recall curves, model feature importances, and a threshold sweep so
-the precision/recall trade-off at operating points other than 0.5 is visible.
+Also shown: per-class precision/recall/F1/support, a confusion matrix (which
+grows with the number of classes), ROC and precision-recall curves, and model
+feature importances. Where a metric is undefined, a note says so; for
+example, the model never predicted a class (precision 0/0), or a class is
+absent from the split (recall and AUC undefined).
+
+**Repeated resampling (variance, not a single number).** This step is
+optional and on by default. It refits the model *and both baselines on the
+same folds* using only the development rows (train + validation); **the test
+split is never used**. The fold scheme follows the split strategy:
+
+- random: repeated stratified 5-fold;
+- group: stratified group k-fold;
+- time: forward-chaining folds, as a single pass.
+
+It reports the mean, standard deviation, min/max and mean ± 1.96 standard
+errors per metric. Folds share training rows, so that interval is optimistic.
+It shows how much a score moves, and it is not a formal confidence interval.
+Above 20,000 development rows the data is stratified-subsampled first, and
+the app says so. Compute cost is roughly *(folds × repeats) × (model + 2
+baselines)* fits.
+
+**Thresholds.** For binary problems with scores, a sweep from 0.05 to 0.95
+shows precision, recall and F1, plus true/false positive and negative counts
+at each threshold. No threshold is universally correct: the right one depends
+on what a missed attack and a false alarm each cost in practice. Choose it on
+the validation split.
+
+**Calibration check.** This *evaluates* the raw positive-class scores and
+does not calibrate them. It reports a Brier score against an
+"always predict the base rate" reference, and a quantile-binned reliability
+curve on the validation split (or the test split when there is no validation
+split). It is shown only with at least 100 rows and 20 positives. All scores
+in the UI and in exports are labelled raw and uncalibrated.
+
+**Models deliberately not added.** Neural networks or more model families
+were not added. The four existing models plus baselines cover the teaching
+use case, and more complexity would not make the evaluation more honest.
 
 ## Privacy and data handling
 
@@ -237,8 +313,16 @@ the precision/recall trade-off at operating points other than 0.5 is visible.
 - Prediction exports **omit feature values by default**, so a results file need
   not copy flow records out of the session. Including them is an explicit
   opt-in with a warning.
-- Every export carries the dataset name, whether the data is synthetic, the
-  settings fingerprint and the caveat that predictions are not verdicts.
+- Every export carries a provenance block with these fields: dataset name and
+  content fingerprint, synthetic flag, rows used, split sizes, strategy and
+  column, seed, settings fingerprint, class names, positive class, raw label
+  mapping, software versions, and `live_traffic: not implemented`. Metrics
+  CSVs carry a `dataset_is_synthetic` column. Synthetic Markdown reports open
+  with the synthetic warning, and synthetic export file names start with
+  `SYNTHETIC_`.
+- The JSON and Markdown exports include the baseline results, the resampling
+  summary and the calibration check. The JSON also includes the duplicate and
+  leakage diagnostics as counts, never row values.
 - Upload flow *statistics*. Do not upload packet payloads, credentials or
   personal data.
 
@@ -254,9 +338,17 @@ the precision/recall trade-off at operating points other than 0.5 is visible.
 - **Importances are not explanations.** They show what the model leaned on,
   not what causes an attack.
 - **Probabilities are uncalibrated.** A score of 0.9 is not a 90% chance of an
-  intrusion.
-- **Single-split estimates.** No cross-validation or repeated-run confidence
-  intervals; a single held-out score carries real variance.
+  intrusion. The calibration check measures how far off the scores are on one
+  split; it does not fix them.
+- **Resampling intervals are optimistic.** Folds overlap, so the ± interval
+  understates uncertainty, and it describes only this dataset.
+- **The range check is per feature.** "Outside familiar data" means a value
+  outside the training split's min–max, or a category never seen in training.
+  It cannot detect unusual *combinations* of in-range values. It is not drift
+  detection, because nothing is monitored over time.
+- **No cross-dataset evaluation.** Training on one dataset and testing on
+  another is not offered, because the CIC and NSL-KDD schemas do not share a
+  defensible feature or label mapping.
 - **Unvalidated.** Nothing here has been tested against operational traffic or
   reviewed as a security control.
 
@@ -268,7 +360,9 @@ nids/schema.py          Supported CSV layouts, column-name normalisation
 nids/data.py            CSV parsing, synthetic demo generator
 nids/validation.py      Schema checks, cleaning, structured issue reporting
 nids/preprocessing.py   Pipelines fitted on training data only
-nids/splitting.py       Leakage-safe stratified train/validation/test split
+nids/splitting.py       Leakage-safe random / group / time train/validation/test split
+nids/resampling.py      Repeated k-fold on development rows (model + baselines)
+nids/diagnostics.py     Read-only duplicate, overlap and feature-range checks
 nids/training.py        Model registry, reproducible config, fitted model
 nids/evaluation.py      Metrics, curves, baselines, threshold sweep
 nids/export.py          In-memory export payloads
@@ -279,12 +373,16 @@ tests/                  pytest suite
 
 ## Tests
 
-112 tests cover column normalisation and schema detection, validation and
+The test suite covers column normalisation and schema detection, validation and
 cleaning (missing columns, bad labels, duplicates, `Infinity`, imbalance,
 limits), leakage-safe splitting (disjoint parts, reproducibility,
 stratification, fallback), preprocessing fitted on training data only, feature
 order preservation at inference, metric correctness against hand-computed
-cases, export provenance and caveats, chart rendering, and the deployment config
+cases, undefined-metric notes, threshold error counts, calibration checks,
+group/time splits, resampling that never touches test rows, identifier
+exclusion and explicit label mapping, range checks, multi-class exports,
+export provenance and caveats, chart rendering, a headless end-to-end run of
+the Streamlit app (`tests/test_app_journey.py`), and the deployment config
 (that `maxUploadSize` matches the app's own limit, that pins match what is
 installed, and that only one dependency file is present).
 
