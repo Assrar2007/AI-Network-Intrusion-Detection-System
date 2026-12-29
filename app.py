@@ -152,7 +152,10 @@ def page_overview() -> None:
     st.caption("An educational, offline machine-learning workbench for "
                "labelled network-flow data.")
 
-    st.error(
+    # Amber, not red: this is a standing disclaimer, not a failure. Red read
+    # as "something went wrong" to the first person who opened the deployed
+    # app. The wording is unchanged.
+    st.warning(
         "**Not a network monitor, not a security product.** " + NOT_A_MONITOR
         + " Its predictions are statistical guesses that can be wrong in both "
         "directions and must be reviewed by a qualified analyst before anyone "
@@ -789,7 +792,7 @@ def page_export() -> None:
 def page_about() -> None:
     st.title("About & limitations")
 
-    st.error("**This is not a security product.** " + NOT_A_MONITOR)
+    st.warning("**This is not a security product.** " + NOT_A_MONITOR)
 
     st.subheader("What the three data modes mean")
     st.markdown(
