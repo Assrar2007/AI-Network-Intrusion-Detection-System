@@ -80,3 +80,43 @@ def test_class_balance_shares_sum_to_one():
     balance = class_balance(frame()["label"], {0: "benign", 1: "attack"})
     assert set(balance["class"]) == {"benign", "attack"}
     assert abs(balance["share"].sum() - 1.0) < 1e-6
+
+
+# --- group- and time-aware splits ------------------------------------------
+
+
+
+def test_group_split_keeps_every_group_in_one_part(clean_frame):
+    groups = pd.Series(np.arange(len(clean_frame)) % 30, index=clean_frame.index)
+    split = split_dataset(clean_frame, strategy="group", split_values=groups,
+                          split_column="source_ip")
+    parts = [set(groups.loc[p.index]) for p in (split.X_train, split.X_val, split.X_test)]
+    assert not (parts[0] & parts[1]) and not (parts[0] & parts[2]) and not (parts[1] & parts[2])
+    assert split.strategy == "group" and "source_ip" in split.describe()
+    assert sum(split.sizes.values()) == len(clean_frame)
+
+
+def test_group_split_refuses_too_few_groups(clean_frame):
+    groups = pd.Series(np.arange(len(clean_frame)) % 2, index=clean_frame.index)
+    with pytest.raises(ValueError, match="distinct value"):
+        split_dataset(clean_frame, strategy="group", split_values=groups)
+
+
+def test_time_split_tests_on_the_latest_rows(clean_frame):
+    stamps = pd.Series(pd.date_range("2024-01-01", periods=len(clean_frame), freq="s"))
+    stamps = stamps.sample(frac=1.0, random_state=0).reset_index(drop=True)
+    split = split_dataset(clean_frame, strategy="time", split_values=stamps,
+                          split_column="timestamp")
+    assert stamps.loc[split.X_train.index].max() < stamps.loc[split.X_val.index].min()
+    assert stamps.loc[split.X_val.index].max() < stamps.loc[split.X_test.index].min()
+
+
+def test_time_split_rejects_unparseable_times(clean_frame):
+    stamps = pd.Series(["not a time"] * len(clean_frame))
+    with pytest.raises(ValueError, match="could not be read"):
+        split_dataset(clean_frame, strategy="time", split_values=stamps)
+
+
+def test_group_split_needs_metadata(clean_frame):
+    with pytest.raises(ValueError, match="metadata"):
+        split_dataset(clean_frame, strategy="group")

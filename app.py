@@ -16,14 +16,30 @@ import streamlit as st
 
 from nids import charts, export
 from nids.data import SYNTHETIC_DATASET_NAME, load_synthetic, load_upload
+from nids.diagnostics import (
+    check_row_against_ranges,
+    cross_split_overlap,
+    duplicate_report,
+    familiarity_verdict,
+    frame_fingerprint,
+)
 from nids.evaluation import (
     METRIC_GLOSSARY,
+    calibration_check,
     comparison_table,
     evaluate_model,
     threshold_table,
 )
 from nids.preprocessing import align_to_schema
-from nids.schema import SCHEMAS, get_schema
+from nids.resampling import repeated_evaluation
+from nids.schema import (
+    GROUP_CANDIDATES,
+    SCHEMAS,
+    TIME_CANDIDATES,
+    get_schema,
+    is_benign,
+    normalise_name,
+)
 from nids.splitting import class_balance, split_dataset
 from nids.training import (
     MODEL_CHOICES,
@@ -78,6 +94,14 @@ def init_state() -> None:
         "model_key": None,     # (data_key, config fingerprint)
         "results": [],         # list[EvaluationResult]
         "baselines": {},
+        "baseline_results": [],   # list[EvaluationResult], same split as results
+        "resampling": None,       # ResamplingResult
+        "calibration": None,      # CalibrationCheck
+        "overlap": {},            # rows of val/test whose features occur in train
+        "diagnostics": None,      # (data_key, DuplicateReport)
+        "runs_on_data": 0,        # trainings on the current dataset
+        "upload_cache": None,     # (cache_key, LoadedData) for the last parse
+        "data_fingerprint": "",   # content hash of the cleaned table
         "split": None,
     }
     for key, value in defaults.items():
@@ -86,13 +110,22 @@ def init_state() -> None:
 
 def clear_model() -> None:
     st.session_state.update(model=None, model_key=None, results=[],
-                            baselines={}, split=None)
+                            baselines={}, baseline_results=[], resampling=None,
+                            calibration=None, overlap={}, split=None)
 
 
 def set_dataset(loaded, clean, report, data_key) -> None:
     st.session_state.update(loaded=loaded, clean=clean, report=report,
-                            data_key=data_key)
+                            data_key=data_key, diagnostics=None,
+                            runs_on_data=0,
+                            data_fingerprint=frame_fingerprint(clean))
     clear_model()
+
+
+def safe_error(prefix: str, exc: Exception) -> None:
+    """Show a failure without echoing exception text, which can quote rows."""
+    st.error(f"{prefix} ({type(exc).__name__}). Check the settings and the "
+             "file, then try again.")
 
 
 @st.cache_data(show_spinner=False)
@@ -307,6 +340,13 @@ def page_data() -> None:
         headerless = c3.toggle("File has no header row (NSL-KDD)",
                                value=False,
                                disabled=schema_key != "nslkdd")
+        exclude_ids = st.toggle(
+            "Keep identifier columns (IPs, flow IDs, timestamps) out of the "
+            "features", value=True,
+            help="Recommended. Identifiers let a model memorise hosts or times "
+                 "instead of learning flow behaviour. They stay available for "
+                 "group- and time-aware splits.",
+        )
 
         upload = st.file_uploader(
             f"Labelled flow CSV (max {MAX_FILE_BYTES // 1_000_000} MB, "
@@ -321,14 +361,46 @@ def page_data() -> None:
             if size_issue is not None:
                 st.error(size_issue.message)
                 return
+            parse_key = (getattr(upload, "file_id", upload.name), len(raw),
+                         schema_key, headerless)
             try:
-                with st.spinner("Parsing and validating..."):
-                    loaded = load_upload(raw, source_name=upload.name,
-                                         schema_key=schema_key,
-                                         headerless_nslkdd=headerless)
+                cached = st.session_state.upload_cache
+                if cached and cached[0] == parse_key:
+                    loaded = cached[1]
+                else:
+                    with st.spinner("Parsing..."):
+                        loaded = load_upload(raw, source_name=upload.name,
+                                             schema_key=schema_key,
+                                             headerless_nslkdd=headerless)
+                    st.session_state.upload_cache = (parse_key, loaded)
+
+                benign_choice = None
+                norm_cols = {normalise_name(c): c for c in loaded.frame.columns}
+                label_src = norm_cols.get(normalise_name(label_column))
+                if binary and label_src is not None:
+                    raw_labels = (loaded.frame[label_src].dropna().astype(str)
+                                  .str.strip().value_counts())
+                    if len(raw_labels) <= 200:
+                        defaults = [v for v in raw_labels.index
+                                    if is_benign(v, schema)]
+                        benign_choice = st.multiselect(
+                            "Raw label values that mean benign (class 0)",
+                            list(raw_labels.index), default=defaults,
+                            format_func=lambda v: f"{v} ({raw_labels[v]:,} rows)",
+                            help="Every other value becomes 'attack' (class 1), "
+                                 "the positive class for precision, recall and "
+                                 "threshold analysis. Defaults come from the "
+                                 "schema's documented benign labels.",
+                        )
+                        if not benign_choice:
+                            st.error("Select at least one benign label value.")
+                            return
+                with st.spinner("Validating..."):
                     clean, report = validate_dataframe(
                         loaded.frame, schema,
                         label_column=label_column, binary_labels=binary,
+                        benign_values=benign_choice,
+                        exclude_identifiers=exclude_ids,
                     )
             except UnicodeDecodeError:
                 st.error("That file is not readable as text. Upload a CSV, not "
@@ -337,11 +409,13 @@ def page_data() -> None:
             except pd.errors.EmptyDataError:
                 st.error("The file is empty.")
                 return
-            except pd.errors.ParserError as exc:
-                st.error(f"The file could not be parsed as CSV: {exc}")
+            except pd.errors.ParserError:
+                st.error("The file could not be parsed as CSV: rows have "
+                         "inconsistent numbers of fields, or the delimiter is "
+                         "not a comma.")
                 return
             except Exception as exc:  # pragma: no cover - surfaced to the UI
-                st.error(f"Could not read the file: {type(exc).__name__}: {exc}")
+                safe_error("Could not read the file", exc)
                 return
 
             for issue in report.errors:
@@ -356,7 +430,8 @@ def page_data() -> None:
                 st.caption("Nothing was loaded. Fix the errors above and "
                            "upload again.")
             else:
-                key = f"upload::{upload.name}:{len(raw)}:{label_column}:{binary}"
+                key = (f"upload::{upload.name}:{len(raw)}:{label_column}:{binary}"
+                       f":{sorted(benign_choice or [])}:{exclude_ids}:{headerless}")
                 if key != st.session_state.data_key:
                     set_dataset(loaded, clean, report, key)
                 st.success(
@@ -387,6 +462,54 @@ def page_explore() -> None:
     if minority < 0.2:
         c2.warning(f"The smallest class is {minority:.1%} of the data. Judge "
                    "models by recall and PR-AUC, not accuracy.")
+
+    st.subheader("Labels and data quality")
+    with st.expander("How raw labels were mapped", expanded=False):
+        if report.raw_label_mapping:
+            st.dataframe(pd.DataFrame({
+                "raw label": list(report.raw_label_mapping),
+                "class": [names.get(v, v) for v in report.raw_label_mapping.values()],
+                "rows in file": [report.raw_label_counts.get(k, 0)
+                                 for k in report.raw_label_mapping],
+            }), hide_index=True, width="stretch")
+        if report.positive_class_name:
+            st.caption(f"Positive class for precision, recall and thresholds: "
+                       f"**{report.positive_class_name}**.")
+        else:
+            st.caption("Multi-class labels: no single positive class; metrics "
+                       "are macro-averaged.")
+    if report.metadata_columns:
+        st.caption("Identifier/annotation columns kept out of the features: "
+                   + ", ".join(report.metadata_columns))
+    for leak in report.suspected_label_leaks[:1]:
+        st.warning("Possible label leak: "
+                   + ", ".join(report.suspected_label_leaks)
+                   + " alone determine(s) the label exactly.")
+
+    cached = st.session_state.diagnostics
+    if cached is None or cached[0] != st.session_state.data_key:
+        if st.button("Run duplicate diagnostics",
+                     help="Read-only: counts duplicate, near-duplicate and "
+                          "conflicting-label rows. Nothing is removed."):
+            with st.spinner("Checking duplicates..."):
+                dup = duplicate_report(clean)
+            st.session_state.diagnostics = (st.session_state.data_key, dup)
+            cached = st.session_state.diagnostics
+    if cached is not None and cached[0] == st.session_state.data_key:
+        dup = cached[1]
+        d1, d2, d3 = st.columns(3)
+        d1.metric("Exact duplicate feature rows", f"{dup.exact_feature_duplicates:,}",
+                  help="After the exact-row de-duplication done at load time, "
+                       "these remain only if labels differ.")
+        d2.metric("Conflicting-label rows", f"{dup.conflicting_label_rows:,}",
+                  help="Identical features, different labels.")
+        d3.metric(f"Near-duplicates ({dup.near_duplicate_digits} sig. digits)",
+                  f"{dup.near_duplicate_rows:,}",
+                  help="Rows identical once numeric features are rounded. A "
+                       "hint that random splits put near-copies on both sides.")
+        for note in dup.notes:
+            st.warning(note)
+        st.caption("Diagnostics only - the dataset was not changed.")
 
     numeric = [
         c for c in report.feature_names
@@ -467,7 +590,32 @@ def page_train() -> None:
                              0.0, 0.4, 0.2, 0.05,
                              help="Use this split while comparing settings, "
                                   "so the test split stays untouched.")
-        stratify = c6.toggle("Stratify the split", value=True)
+        stratify = c6.toggle("Stratify the split", value=True,
+                             help="Applies to the random strategy only.")
+
+        meta_cols = report.metadata_columns if report.metadata is not None else []
+        group_opts = [c for c in meta_cols if c in GROUP_CANDIDATES]
+        time_opts = [c for c in meta_cols if c in TIME_CANDIDATES]
+        strategies = ["random"] + (["group"] if group_opts else []) + (
+            ["time"] if time_opts else [])
+        s1, s2 = st.columns(2)
+        strategy = s1.radio(
+            "Split strategy", strategies, horizontal=True,
+            format_func={"random": "Random", "group": "By group (host / flow)",
+                         "time": "By time (latest rows held out)"}.get,
+            help="Group and time splits are offered only when the file has a "
+                 "matching identifier column. Random splits overstate scores "
+                 "when related flows from one host or session land on both "
+                 "sides.",
+        )
+        split_column = ""
+        if strategy == "group":
+            split_column = s2.selectbox("Group column", group_opts)
+        elif strategy == "time":
+            split_column = s2.selectbox("Time column", time_opts)
+        elif len(strategies) == 1:
+            s2.caption("Group- and time-aware splits need an IP, flow-ID or "
+                       "timestamp column in the file; none was found.")
 
         st.markdown("**Model hyper-parameters**")
         h1, h2, h3, h4 = st.columns(4)
@@ -484,6 +632,17 @@ def page_train() -> None:
                  "guess. Any model that fails to beat these has learned "
                  "nothing.",
         )
+        r1, r2 = st.columns(2)
+        run_resampling = r1.toggle(
+            "Repeated resampling on development rows", value=True,
+            help="Refits the model and baselines on several folds of the "
+                 "train+validation rows (never the test split) to show how "
+                 "much the scores move. Multiplies training time by roughly "
+                 "the number of folds.",
+        )
+        n_repeats = r2.slider("Repeats of 5-fold", 1, 3, 1,
+                              help="Time splits always use a single "
+                                   "forward-chaining pass.")
         submitted = st.form_submit_button("Train model", type="primary")
 
     config = TrainingConfig(
@@ -498,8 +657,11 @@ def page_train() -> None:
         val_size=float(val_size),
         random_state=int(seed),
         stratify=bool(stratify),
+        split_strategy=strategy,
+        split_column=split_column,
         dataset_name=st.session_state.loaded.source_name,
         dataset_rows=len(clean),
+        dataset_fingerprint=st.session_state.data_fingerprint,
     )
 
     if st.session_state.model is not None and model_is_stale(config):
@@ -508,44 +670,106 @@ def page_train() -> None:
                    "refresh them.")
 
     if submitted:
+        split_values = None
+        if strategy != "random":
+            split_values = report.metadata[split_column]
         try:
-            with st.spinner("Splitting, fitting and evaluating..."):
-                split = split_dataset(
-                    clean,
-                    test_size=config.test_size,
-                    val_size=config.val_size,
-                    random_state=config.random_state,
-                    stratify=config.stratify,
-                )
-                names = label_names()
-                common = dict(
-                    categorical=report.categorical_features,
-                    class_names=names,
-                    dataset_name=st.session_state.loaded.source_name,
-                    is_synthetic=st.session_state.loaded.is_synthetic,
-                )
-                model = train_model(split, config, **common)
-                results = []
-                if len(split.X_val):
-                    results.append(evaluate_model(model, split.X_val,
-                                                  split.y_val,
-                                                  split_name="validation"))
-                results.append(evaluate_model(model, split.X_test, split.y_test,
-                                              split_name="test"))
-                baselines = {}
-                if compare_baselines:
-                    baselines = train_baselines(split, config, **common)
+            progress = st.progress(0.0, text="Splitting...")
+            split = split_dataset(
+                clean,
+                test_size=config.test_size,
+                val_size=config.val_size,
+                random_state=config.random_state,
+                stratify=config.stratify,
+                strategy=strategy,
+                split_values=split_values,
+                split_column=split_column,
+            )
+            names = label_names()
+            # Only binary benign/attack mapping defines a positive class. Two
+            # labels in multi-class mode are ordered alphabetically, so class
+            # 1 there is not necessarily the attack class.
+            positive = 1 if report.positive_class_name else None
+            common = dict(
+                categorical=report.categorical_features,
+                class_names=names,
+                dataset_name=st.session_state.loaded.source_name,
+                is_synthetic=st.session_state.loaded.is_synthetic,
+                positive_class=positive,
+                raw_label_mapping=report.raw_label_mapping,
+            )
+            progress.progress(0.15, text="Fitting the model...")
+            model = train_model(split, config, **common)
+            results = []
+            if len(split.X_val):
+                results.append(evaluate_model(model, split.X_val, split.y_val,
+                                              split_name="validation"))
+            results.append(evaluate_model(model, split.X_test, split.y_test,
+                                          split_name="test"))
+            baselines, baseline_results = {}, []
+            if compare_baselines:
+                progress.progress(0.35, text="Fitting baselines on the same split...")
+                baselines = train_baselines(split, config, **common)
+                for b in baselines.values():
+                    if len(split.X_val):
+                        baseline_results.append(evaluate_model(
+                            b, split.X_val, split.y_val, split_name="validation"))
+                    baseline_results.append(evaluate_model(
+                        b, split.X_test, split.y_test, split_name="test"))
+
+            calibration = None
+            if positive is not None:
+                cal_name = "validation" if len(split.X_val) else "test"
+                X_cal = split.X_val if len(split.X_val) else split.X_test
+                y_cal = split.y_val if len(split.y_val) else split.y_test
+                score = model.positive_scores(X_cal)
+                if score is not None:
+                    calibration = calibration_check(
+                        y_cal, score, positive_class=positive,
+                        split_name=cal_name)
+
+            overlap = {
+                "validation": cross_split_overlap(split.X_train, split.X_val),
+                "test": cross_split_overlap(split.X_train, split.X_test),
+            }
+
+            resampling = None
+            if run_resampling:
+                progress.progress(0.5, text="Repeated resampling on development rows...")
+                try:
+                    resampling = repeated_evaluation(
+                        split, config,
+                        categorical=report.categorical_features,
+                        class_names=names,
+                        positive_class=positive if positive is not None else 1,
+                        group_values=split_values if strategy == "group" else None,
+                        n_repeats=int(n_repeats),
+                        include_baselines=compare_baselines,
+                    )
+                except ValueError as exc:
+                    st.warning(f"Repeated resampling was skipped: {exc}")
+            progress.progress(1.0, text="Done.")
+            progress.empty()
+        except ValueError as exc:
+            # Our own ValueErrors describe settings, never row contents.
+            st.error(f"Training could not run: {exc}")
+            return
         except Exception as exc:
-            st.error(f"Training failed: {type(exc).__name__}: {exc}")
+            safe_error("Training failed", exc)
             return
 
         st.session_state.update(
             model=model, split=split, results=results, baselines=baselines,
+            baseline_results=baseline_results, calibration=calibration,
+            resampling=resampling, overlap=overlap,
             model_key=(st.session_state.data_key, config.fingerprint()),
+            runs_on_data=st.session_state.runs_on_data + 1,
         )
         st.success(f"Trained in {model.train_seconds:.2f}s. "
                    f"{split.describe()}.")
-        if not split.stratified and config.stratify:
+        for note in split.notes:
+            st.info(note)
+        if not split.stratified and config.stratify and strategy == "random":
             st.warning("Stratification was requested but a class was too small "
                        "to appear in every split, so a plain random split was "
                        "used.")
@@ -559,10 +783,39 @@ def page_train() -> None:
     st.subheader("Results")
     st.caption(
         f"Dataset **{model.dataset_name}** "
-        f"({'synthetic' if model.is_synthetic else 'uploaded file'}), split "
-        f"{model.split_sizes}, seed {model.config.random_state}, settings "
-        f"fingerprint `{model.fingerprint}`."
+        f"({'SYNTHETIC' if model.is_synthetic else 'uploaded file'}, content "
+        f"`{model.dataset_fingerprint or 'n/a'}`), {model.n_rows_used:,} rows, "
+        f"split {model.split_sizes} by **{model.split_strategy}**"
+        + (f" on `{model.split_column}`" if model.split_column else "")
+        + f", seed {model.config.random_state}, settings fingerprint "
+        f"`{model.fingerprint}`."
     )
+    runs = st.session_state.runs_on_data
+    if runs > 1:
+        st.warning(
+            f"You have trained {runs} times on this dataset in this session, "
+            "and each run reported a test score. Choosing settings by "
+            "comparing test scores turns the test split into a validation "
+            "split; compare settings on validation or resampling results."
+        )
+    overlap = st.session_state.overlap
+    for split_name, count in overlap.items():
+        if count:
+            st.warning(
+                f"{count:,} {split_name} row(s) have a feature vector identical "
+                "to a training row (labels may differ). Those rows were "
+                "effectively seen in training, which inflates the score."
+            )
+
+    resampling = st.session_state.resampling
+    if resampling is not None:
+        st.markdown(f"**Repeated resampling** ({resampling.scheme} folds, "
+                    f"{resampling.n_folds_run} folds over "
+                    f"{resampling.n_rows:,} development rows; test split not "
+                    "used)")
+        st.dataframe(resampling.summary, hide_index=True, width="stretch")
+        for note in resampling.notes:
+            st.caption(note)
 
     split_names = [r.split_name for r in results]
     chosen_name = st.radio("Split to report", split_names,
@@ -586,9 +839,13 @@ def page_train() -> None:
             charts.confusion_chart(result.confusion,
                                    f"Confusion matrix - {chosen_name} split"),
             width="stretch")
-        st.caption("Rows are the truth, columns the prediction. Off-diagonal "
-                   "cells are the errors: missed attacks (bottom-left) and "
-                   "false alarms (top-right).")
+        if len(model.class_names) == 2:
+            st.caption("Rows are the truth, columns the prediction. "
+                       "Off-diagonal cells are the errors: missed attacks "
+                       "(bottom-left) and false alarms (top-right).")
+        else:
+            st.caption("Rows are the truth, columns the prediction. Every "
+                       "off-diagonal cell is a confusion between two classes.")
     with right:
         st.markdown("**Per-class metrics**")
         st.dataframe(result.per_class, hide_index=True, width="stretch")
@@ -612,22 +869,51 @@ def page_train() -> None:
         split = st.session_state.split
         X = split.X_test if chosen_name == "test" else split.X_val
         y = split.y_test if chosen_name == "test" else split.y_val
-        proba = model.predict_proba(X)
-        if proba is not None and proba.shape[1] == 2:
-            st.subheader("Choosing an operating point")
-            table = threshold_table(y, proba[:, 1])
+        score = model.positive_scores(X)
+        if score is not None:
+            st.subheader("How the threshold trades false alarms for misses")
+            if chosen_name == "test":
+                st.warning("You are looking at the test split. Pick a "
+                           "threshold on the validation split; reading it off "
+                           "the test split makes the test score optimistic.")
+            st.caption("Scores are the model's raw outputs. There is no "
+                       "universally correct threshold: the right one depends "
+                       "on what a missed attack and a false alarm each cost "
+                       "where the model would be used.")
+            table = threshold_table(y, score, positive_class=model.positive_class)
             st.altair_chart(charts.threshold_chart(table), width="stretch")
+            pick = st.select_slider("Inspect a threshold",
+                                    options=list(table["threshold"]), value=0.5)
+            row = table.loc[table["threshold"] == pick].iloc[0]
+            t1, t2, t3, t4 = st.columns(4)
+            t1.metric("Flagged", f"{row['flagged']:,}")
+            t2.metric("False alarms (FP)", f"{row['false_positives']:,}")
+            t3.metric("Missed attacks (FN)", f"{row['false_negatives']:,}")
+            t4.metric("Caught attacks (TP)", f"{row['true_positives']:,}")
             with st.expander("Threshold table"):
                 st.dataframe(table, hide_index=True, width="stretch")
 
-    if st.session_state.baselines:
+    calibration = st.session_state.calibration
+    if calibration is not None:
+        with st.expander(f"Do the raw scores behave like probabilities? "
+                         f"(calibration check, {calibration.split_name} split)"):
+            c1, c2 = st.columns(2)
+            c1.metric("Brier score", f"{calibration.brier:.4f}",
+                      help=METRIC_GLOSSARY["brier"])
+            c2.metric("Base-rate reference", f"{calibration.brier_reference:.4f}")
+            st.altair_chart(charts.reliability_chart(calibration.table),
+                            width="stretch")
+            for note in calibration.notes:
+                st.caption(note)
+    elif model.positive_class is not None and len(model.class_names) == 2:
+        st.caption("Calibration check not shown: the evaluation split is too "
+                   "small, has too few attacks, or the model gives no scores.")
+
+    if st.session_state.baseline_results:
         st.subheader("Baseline comparison")
-        split = st.session_state.split
-        X = split.X_test if chosen_name == "test" else split.X_val
-        y = split.y_test if chosen_name == "test" else split.y_val
         rows = [result] + [
-            evaluate_model(b, X, y, split_name=chosen_name)
-            for b in st.session_state.baselines.values()
+            r for r in st.session_state.baseline_results
+            if r.split_name == chosen_name
         ]
         table = comparison_table(rows)
         st.dataframe(table, hide_index=True, width="stretch")
@@ -650,27 +936,42 @@ def page_analyse() -> None:
         "prediction, not a verdict."
     )
     st.caption(
-        f"Inputs are validated against the {len(model.feature_names)} features "
-        f"of the trained model ({model.dataset_name}). Values you leave blank "
-        "are imputed using statistics learned from the training split only."
+        f"Inputs follow the {len(model.feature_names)} features of the trained "
+        f"model ({model.dataset_name}). Defaults are training-split medians; "
+        "each field's help shows the range seen in the training split. Values "
+        "outside it are accepted but flagged after scoring."
     )
+    if model.raw_label_mapping and model.positive_class is not None:
+        st.caption("Class meaning: " + "; ".join(
+            f"{model.class_names[c]} = "
+            + ", ".join(k for k, v in model.raw_label_mapping.items() if v == c)[:120]
+            for c in sorted(model.class_names)))
 
     clean = st.session_state.clean
-    defaults = clean[list(model.feature_names)].median(numeric_only=True)
+    ranges = model.feature_ranges
 
     with st.form("flow_form"):
         values: dict[str, object] = {}
         columns = st.columns(3)
         for index, name in enumerate(model.feature_names):
             target = columns[index % 3]
-            if name in model.categorical_features or not pd.api.types.is_numeric_dtype(clean[name]):
-                options = sorted(clean[name].dropna().astype(str).unique())[:200]
-                values[name] = target.selectbox(name, options, key=f"f_{name}")
-            else:
-                default = float(defaults.get(name, 0.0))
+            rng = ranges.get(name)
+            if rng is not None and rng.kind == "categorical":
+                options = list(rng.categories)[:200] or ["(none)"]
+                values[name] = target.selectbox(
+                    name, options, key=f"f_{name}",
+                    help=f"{len(rng.categories)} categories seen in training.")
+            elif rng is not None and rng.minimum is not None:
                 values[name] = target.number_input(
-                    name, value=default, format="%.4f", key=f"f_{name}"
+                    name, value=float(rng.median), format="%.4f", key=f"f_{name}",
+                    help=(f"Training split: min {rng.minimum:g}, 1st pct "
+                          f"{rng.p01:g}, median {rng.median:g}, 99th pct "
+                          f"{rng.p99:g}, max {rng.maximum:g}."),
                 )
+            else:
+                values[name] = target.number_input(
+                    name, value=None, format="%.4f", key=f"f_{name}",
+                    help="No usable training values; it will be imputed.")
         analyse = st.form_submit_button("Score this flow", type="primary")
 
     if not analyse:
@@ -684,8 +985,11 @@ def page_analyse() -> None:
         st.error(f"Input does not match the model's feature schema: {exc}")
         return
     except Exception as exc:  # pragma: no cover - surfaced to the UI
-        st.error(f"Could not score this flow: {type(exc).__name__}: {exc}")
+        safe_error("Could not score this flow", exc)
         return
+
+    findings = check_row_against_ranges(values, ranges)
+    verdict = familiarity_verdict(findings)
 
     name = model.class_names.get(prediction, str(prediction))
     confidence = None
@@ -696,7 +1000,7 @@ def page_analyse() -> None:
 
     headline = f"Model prediction: **{name}**"
     if confidence is not None:
-        headline += f" (model-assigned probability {confidence:.1%})"
+        headline += f" (raw model score {confidence:.2f}, not a probability)"
     if name == "benign":
         st.success(headline)
     else:
@@ -707,16 +1011,39 @@ def page_analyse() -> None:
         f"**{model.dataset_name}**"
         + (" - SYNTHETIC DATA, so this prediction demonstrates the mechanics "
            "and nothing more." if model.is_synthetic else ".")
-        + " The probability is the model's own confidence, which is not a "
+        + " The score is the estimator's raw output, which is not a "
         "calibrated likelihood that an intrusion occurred. Treat the result as "
         "one input to a human investigation, never as a finding."
     )
+
+    if verdict == "outside":
+        st.warning(
+            "**Uncertain: outside familiar data.** At least one value lies "
+            "outside the range seen in the training split, or is a category "
+            "the model never saw. The model has no data there, so this "
+            "prediction is an extrapolation and deserves less weight."
+        )
+    elif verdict == "unusual":
+        st.info("Some values fall in the sparse tails (outside the 1st-99th "
+                "percentile) of the training split; treat the prediction with "
+                "extra caution.")
+    if findings:
+        with st.expander(f"Range check ({len(findings)} finding(s))",
+                         expanded=verdict == "outside"):
+            st.dataframe(pd.DataFrame([
+                {"feature": f.feature, "value": str(f.value), "finding": f.level,
+                 "detail": f.detail} for f in findings
+            ]), hide_index=True, width="stretch")
+    st.caption("The range check compares each value with the training split "
+               "one feature at a time. It cannot see unusual *combinations* "
+               "of in-range values, and a familiar-looking row can still be "
+               "misclassified.")
 
     if proba is not None:
         scores = pd.DataFrame({
             "class": [model.class_names.get(int(c), str(c))
                       for c in model.pipeline[-1].classes_],
-            "probability": proba[0].round(4),
+            "raw score": proba[0].round(4),
         })
         st.dataframe(scores, hide_index=True, width="content")
 
@@ -761,19 +1088,39 @@ def page_export() -> None:
         y = split.y_test if choice == "test" else split.y_val
 
     stamp = f"{model.fingerprint}_{choice}"
+    if model.is_synthetic:
+        stamp = "SYNTHETIC_" + stamp
+    extras = dict(
+        baseline_results=st.session_state.baseline_results,
+        resampling=st.session_state.resampling,
+        calibration=st.session_state.calibration,
+    )
+    diag = st.session_state.diagnostics
+    report = st.session_state.report
+    diagnostics = {
+        "cross_split_identical_feature_rows": st.session_state.overlap,
+        "identifier_columns_excluded": report.metadata_columns,
+        "suspected_label_leaks": report.suspected_label_leaks,
+        "exact_duplicates_removed_at_load": report.n_duplicates_removed,
+    }
+    if diag is not None and diag[0] == st.session_state.data_key:
+        diagnostics["duplicates"] = diag[1].as_dict()
     c1, c2, c3, c4 = st.columns(4)
     c1.download_button(
-        "Metrics (CSV)", export.metrics_csv(results),
+        "Metrics (CSV)",
+        export.metrics_csv(results + st.session_state.baseline_results),
         file_name=f"nids_metrics_{stamp}.csv", mime="text/csv",
         width="stretch",
     )
     c2.download_button(
-        "Full run record (JSON)", export.results_json(model, results),
+        "Full run record (JSON)",
+        export.results_json(model, results, diagnostics=diagnostics, **extras),
         file_name=f"nids_run_{stamp}.json", mime="application/json",
         width="stretch",
     )
     c3.download_button(
-        "Summary report (Markdown)", export.report_markdown(model, results),
+        "Summary report (Markdown)",
+        export.report_markdown(model, results, **extras),
         file_name=f"nids_report_{stamp}.md", mime="text/markdown",
         width="stretch",
     )
@@ -785,7 +1132,7 @@ def page_export() -> None:
     )
 
     st.subheader("Preview of the run record")
-    st.code(export.report_markdown(model, results).decode("utf-8"),
+    st.code(export.report_markdown(model, results, **extras).decode("utf-8"),
             language="markdown")
 
 
@@ -820,7 +1167,19 @@ def page_about() -> None:
         "- **Importances are not explanations.** They show what the model "
         "leaned on, not what causes an attack.\n"
         "- **Probabilities are uncalibrated.** A score of 0.9 is not a 90% "
-        "chance of an intrusion.\n"
+        "chance of an intrusion. The calibration check on the Train page "
+        "measures how far off scores are on one split; it does not fix "
+        "them.\n"
+        "- **Resampling intervals are optimistic.** Folds share rows, so the "
+        "+/- interval understates uncertainty and describes only this "
+        "dataset.\n"
+        "- **The range check is per feature.** 'Outside familiar data' means a "
+        "value beyond the training split's min-max or an unseen category. It "
+        "misses unusual combinations of in-range values and is not drift "
+        "detection.\n"
+        "- **Group/time splits need real metadata.** They are offered only "
+        "when the file has an IP, flow-ID or timestamp column; groups are "
+        "never inferred.\n"
         "- **Repeated test-set use erodes the estimate.** Tune on the "
         "validation split; look at the test split once.\n"
         "- **Unvalidated.** Nothing here has been tested against operational "

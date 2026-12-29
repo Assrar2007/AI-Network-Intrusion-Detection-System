@@ -56,8 +56,11 @@ class TrainingConfig:
     val_size: float = 0.2
     random_state: int = 42
     stratify: bool = True
+    split_strategy: str = "random"
+    split_column: str = ""
     dataset_name: str = ""
     dataset_rows: int = 0
+    dataset_fingerprint: str = ""
 
     def fingerprint(self) -> str:
         payload = json.dumps(asdict(self), sort_keys=True, default=str)
@@ -144,6 +147,16 @@ class TrainedModel:
     dataset_name: str
     is_synthetic: bool
     fingerprint: str = field(default="")
+    split_strategy: str = "random"
+    split_column: str = ""
+    split_notes: tuple[str, ...] = ()
+    #: Integer class of the positive ("attack") class in binary problems.
+    positive_class: int | None = 1
+    #: Raw label value -> class, as validation mapped it.
+    raw_label_mapping: dict[str, int] = field(default_factory=dict)
+    dataset_fingerprint: str = ""
+    #: Feature summaries learned from the training split only.
+    feature_ranges: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.fingerprint:
@@ -151,6 +164,22 @@ class TrainedModel:
 
     def predict(self, frame: pd.DataFrame) -> np.ndarray:
         return self.pipeline.predict(self._ordered(frame))
+
+    @property
+    def n_rows_used(self) -> int:
+        return int(sum(self.split_sizes.values()))
+
+    def positive_scores(self, frame: pd.DataFrame) -> np.ndarray | None:
+        """Raw (uncalibrated) score for the positive class, binary only."""
+        if self.positive_class is None or len(self.class_names) != 2:
+            return None
+        proba = self.predict_proba(frame)
+        if proba is None:
+            return None
+        classes = list(getattr(self.pipeline[-1], "classes_", []))
+        if self.positive_class not in classes:
+            return None
+        return proba[:, classes.index(self.positive_class)]
 
     def predict_proba(self, frame: pd.DataFrame) -> np.ndarray | None:
         if not hasattr(self.pipeline[-1], "predict_proba"):
@@ -196,8 +225,11 @@ def train_model(
     class_names: dict[int, str] | None = None,
     dataset_name: str = "",
     is_synthetic: bool = False,
+    positive_class: int | None = 1,
+    raw_label_mapping: dict[str, int] | None = None,
 ) -> TrainedModel:
     """Fit the pipeline on the training split only."""
+    from .diagnostics import feature_ranges
     pipeline = build_pipeline(split, config, categorical)
     started = time.perf_counter()
     pipeline.fit(split.X_train, split.y_train)
@@ -214,6 +246,13 @@ def train_model(
         stratified=split.stratified,
         dataset_name=dataset_name or config.dataset_name,
         is_synthetic=is_synthetic,
+        split_strategy=split.strategy,
+        split_column=split.split_column,
+        split_notes=split.notes,
+        positive_class=positive_class if len(class_names or {0: 0, 1: 1}) == 2 else None,
+        raw_label_mapping=dict(raw_label_mapping or {}),
+        dataset_fingerprint=config.dataset_fingerprint,
+        feature_ranges=feature_ranges(split.X_train, categorical or ()),
     )
 
 
@@ -225,11 +264,12 @@ def train_baselines(
     class_names: dict[int, str] | None = None,
     dataset_name: str = "",
     is_synthetic: bool = False,
+    **kwargs,
 ) -> dict[str, TrainedModel]:
     """Fit the trivial baselines any real result has to beat."""
+    from dataclasses import replace
     out: dict[str, TrainedModel] = {}
     for key in BASELINE_MODELS:
-        from dataclasses import replace
         out[key] = train_model(
             split,
             replace(config, model_key=key),
@@ -237,6 +277,7 @@ def train_baselines(
             class_names=class_names,
             dataset_name=dataset_name,
             is_synthetic=is_synthetic,
+            **kwargs,
         )
     return out
 
